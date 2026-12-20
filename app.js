@@ -10,6 +10,7 @@ const POS = { n: '명사', v: '동사', a: '형용사', d: '부사', x: '기타'
 const $view = document.getElementById('view');
 let state = load();
 let session = null;
+let test = null;
 let route = 'home';
 
 /* ---------- 날짜 ---------- */
@@ -26,13 +27,17 @@ function addDays(str, n) {
 /* ---------- 저장 ---------- */
 function fresh() {
   return { v: 1, words: [], deleted: [], prog: {}, log: {}, stars: 0,
-    settings: { newPerDay: 10, rate: 0.9, typing: true } };
+    tests: [],
+    settings: { newPerDay: 10, rate: 0.9, mode: 'step', voice: '' } };
 }
 function load() {
   let s;
   try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) { s = null; }
   if (!s || !Array.isArray(s.words)) s = fresh();
   s.settings = Object.assign(fresh().settings, s.settings);
+  if (s.settings.typing === false) s.settings.mode = 'choice';
+  delete s.settings.typing;
+  s.tests = s.tests || [];
   s.deleted = s.deleted || []; s.prog = s.prog || {}; s.log = s.log || {}; s.stars = s.stars || 0;
   // 기본 단어 중 아직 없는 것(직접 지운 것은 제외)을 채워 넣습니다.
   const have = new Set(s.words.map((w) => w.id));
@@ -54,6 +59,7 @@ function logOf(day) {
 }
 
 /* ---------- 도우미 ---------- */
+function showNote(msg) { alert(msg); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -81,15 +87,59 @@ function sentenceHtml(w, hide) {
 function byId(id) { return state.words.find((w) => w.id === id); }
 function norm(s) { return String(s).trim().toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, ' '); }
 
+/* 발음: 기본 단어와 예문은 미리 만들어 둔 음성 파일을 틀고,
+   직접 추가하거나 고친 단어는 기기의 음성 합성으로 읽습니다. */
+const CLIPS = {};
+const NO_WORD_CLIP = [103]; // 음성 파일을 만들지 못한 단어 번호
+BASE_WORDS.forEach((b, i) => {
+  if (!NO_WORD_CLIP.includes(i + 1)) CLIPS[b[0].toLowerCase()] = 'audio/w/' + (i + 1) + '.mp3';
+  CLIPS[b[3]] = 'audio/s/' + (i + 1) + '.mp3';
+});
+const blobs = {};
+const player = new Audio();
+function clipOf(text) { return CLIPS[text] || CLIPS[String(text).toLowerCase()]; }
+// 곧 나올 단어의 음성을 미리 받아 둡니다. 한 번 받은 파일은 인터넷이 없어도 재생됩니다.
+function preload(texts) {
+  texts.forEach((t) => {
+    const src = t && clipOf(t);
+    if (!src || blobs[src]) return;
+    blobs[src] = 'loading';
+    fetch(src).then((r) => (r.ok ? r.blob() : Promise.reject()))
+      .then((bl) => { blobs[src] = URL.createObjectURL(bl); })
+      .catch(() => { delete blobs[src]; });
+  });
+}
 function speak(text) {
+  if (!text) return;
+  const src = clipOf(text);
+  if (!src) { speakDevice(text); return; }
+  try {
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+    const rate = state.settings.rate / 0.9;
+    player.onerror = () => speakDevice(text);
+    player.src = (blobs[src] && blobs[src] !== 'loading') ? blobs[src] : src;
+    player.defaultPlaybackRate = rate;
+    player.playbackRate = rate;
+    const pr = player.play();
+    if (pr && pr.catch) pr.catch((e) => { if (e && e.name === 'NotSupportedError') speakDevice(text); });
+  } catch (e) { speakDevice(text); }
+}
+const NOVELTY = /Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Eddy|Flo|Grandma|Grandpa|Reed|Rocko|Sandy|Shelley|Fred|Junior|Ralph/i;
+const PREFERRED = [/natural/i, /Google US English/i, /Samantha/i, /Ava/i, /Allison/i, /Aria|Jenny/i];
+function deviceVoices() {
+  if (!('speechSynthesis' in window)) return [];
+  const score = (v) => (/^en[-_]US/i.test(v.lang) ? 4 : 0) + (PREFERRED.some((r) => r.test(v.name)) ? 2 : 0) + (NOVELTY.test(v.name) ? -8 : 0);
+  return speechSynthesis.getVoices().filter((v) => /^en/i.test(v.lang)).sort((x, y) => score(y) - score(x));
+}
+function speakDevice(text) {
   if (!('speechSynthesis' in window) || !text) return;
   try {
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = 'en-US';
     u.rate = state.settings.rate;
-    const v = speechSynthesis.getVoices().find((x) => /^en[-_]US/i.test(x.lang)) ||
-              speechSynthesis.getVoices().find((x) => /^en/i.test(x.lang));
+    const vs = deviceVoices();
+    const v = vs.find((x) => x.voiceURI === state.settings.voice) || vs[0];
     if (v) u.voice = v;
     speechSynthesis.speak(u);
   } catch (e) { /* 음성 합성이 없는 기기에서는 조용히 넘어갑니다 */ }
@@ -113,27 +163,21 @@ function plan(extra) {
 
 function startSession(extra) {
   const p = plan(extra);
-  const queue = shuffle(p.due).map((w) => ({ id: w.id, kind: 'quiz' }));
-  // 새 단어는 5개씩 먼저 보여 준 다음 바로 문제로 확인합니다.
-  for (let i = 0; i < p.news.length; i += 5) {
-    const chunk = p.news.slice(i, i + 5);
-    chunk.forEach((w) => queue.push({ id: w.id, kind: 'intro' }));
-    shuffle(chunk).forEach((w) => queue.push({ id: w.id, kind: 'quiz' }));
-  }
+  // 새 단어도 소개 화면 없이 바로 문제로 냅니다. 모르면 '모르겠어요'를 누르고 답을 본 뒤 다시 풉니다.
+  const queue = shuffle(p.due).concat(p.news).map((w) => ({ id: w.id, kind: 'quiz' }));
   if (!queue.length) return;
   session = { queue, idx: 0, ok: 0, n: 0, answered: false };
+  preload(queue.flatMap((q) => { const w = byId(q.id); return [w.w, w.s]; }));
   route = 'study';
   render();
 }
 
 function quizType(w, box) {
-  const canChoose = state.words.length >= 4;
-  const blank = hasBlank(w);
-  if (!canChoose) return 'spell';
+  const mode = state.settings.mode;
+  if (state.words.length < 4 || mode === 'type') return 'spell';
   if (box <= 1) return 'meaning';
-  if (box === 2) return blank ? 'blank' : 'meaning';
-  if (state.settings.typing) return 'spell';
-  return blank ? 'blank' : 'meaning';
+  if (box === 2 || mode === 'choice') return hasBlank(w) ? 'blank' : 'meaning';
+  return 'spell';
 }
 
 function distractors(w, field) {
@@ -159,7 +203,8 @@ function grade(correct) {
     if (p) lg.rv++; else lg.nw++;
     if (correct) {
       lg.ok++; session.ok++; state.stars++;
-      const box = Math.min((p ? p.box : 0) + 1, MAXBOX);
+      // 처음 보는 단어를 바로 맞히면 이미 아는 단어로 보고 앞 단계를 건너뜁니다. (고르기 2단계, 쓰기 4단계)
+      const box = p ? Math.min(p.box + 1, MAXBOX) : (item.type === 'spell' ? 4 : 2);
       state.prog[w.id] = { box, due: addDays(t, INTERVAL[box]) };
     } else {
       state.prog[w.id] = { box: 1, due: addDays(t, 1) };
@@ -190,10 +235,11 @@ function next() {
 
 /* ---------- 화면 ---------- */
 function render() {
-  document.body.classList.toggle('studying', route === 'study');
+  document.body.classList.toggle('studying', route === 'study' || route === 'test');
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.go === route));
   ({ home: viewHome, study: viewStudy, done: viewDone, words: viewWords, edit: viewEdit,
-     record: viewRecord, settings: viewSettings }[route] || viewHome)();
+     record: viewRecord, settings: viewSettings, testsetup: viewTestSetup, test: viewTest,
+     testdone: viewTestDone }[route] || viewHome)();
   window.scrollTo(0, 0);
 }
 
@@ -219,6 +265,9 @@ function viewHome() {
       <div class="card stat"><b>${lg.n}</b><span>오늘 푼 문제</span></div>
     </div>
     <div class="card"><h2 style="margin-top:0">오늘의 공부</h2>${action}</div>
+    <div class="card"><div class="row"><div class="grow"><b>✏️ 철자 시험</b>
+      <p class="sub" style="margin:2px 0 0">단어를 직접 써 보고 한꺼번에 채점해요.</p></div>
+      <button class="btn small" id="totest">시험 보기</button></div></div>
     <div class="card">
       <div class="row"><b class="grow">배운 단어</b><span>${learned} / ${state.words.length}</span></div>
       <div class="bar" style="margin:10px 0"><i style="width:${state.words.length ? learned / state.words.length * 100 : 0}%"></i></div>
@@ -226,6 +275,7 @@ function viewHome() {
     </div>`;
   const s = document.getElementById('start'); if (s) s.onclick = () => startSession(0);
   const m = document.getElementById('more'); if (m) m.onclick = () => startSession(5);
+  document.getElementById('totest').onclick = () => { route = 'testsetup'; render(); };
 }
 
 function studyTop() {
@@ -243,27 +293,9 @@ function viewStudy() {
   const item = session.queue[session.idx];
   const w = byId(item.id);
   if (!w) { next(); return; }
-  if (item.kind === 'intro') return viewIntro(w);
   const p = state.prog[w.id];
   if (!item.type) item.type = quizType(w, p ? p.box : 0);
   if (item.type === 'spell') viewSpell(w, item); else viewChoice(w, item);
-}
-
-function viewIntro(w) {
-  $view.innerHTML = studyTop() + `
-    <div class="card">
-      <div class="label">새 단어</div>
-      <div class="row"><div class="word grow">${esc(w.w)}</div><button class="speak" id="sp" aria-label="발음 듣기">🔊</button></div>
-      <div class="meaning">${esc(w.m)}</div>
-      ${w.s ? `<div class="sentence">${sentenceHtml(w, false)}</div><p class="sub">${esc(w.sk)}</p>
-        <button class="btn small ghost" id="sps">문장 듣기</button>` : ''}
-    </div>
-    <button class="btn" id="next">알겠어요</button>`;
-  bindQuit();
-  document.getElementById('sp').onclick = () => speak(w.w);
-  const sps = document.getElementById('sps'); if (sps) sps.onclick = () => speak(w.s);
-  document.getElementById('next').onclick = next;
-  speak(w.w);
 }
 
 function feedbackHtml(w, correct) {
@@ -285,26 +317,25 @@ function viewChoice(w, item) {
        <div class="row"><div class="word grow">${esc(w.w)}</div><button class="speak" id="sp" aria-label="발음 듣기">🔊</button></div>`;
   $view.innerHTML = studyTop() + `<div class="card">${head}</div>
     <div class="options">${item.opts.map((o, i) => `<button class="opt" data-i="${i}">${esc(o)}</button>`).join('')}</div>
-    <div id="fb"></div>`;
+    <div id="fb"><button class="btn ghost" id="idk" style="margin-top:14px">모르겠어요</button></div>`;
   bindQuit();
   const sp = document.getElementById('sp');
   if (sp) { sp.onclick = () => speak(w.w); speak(w.w); }
   const btns = [...document.querySelectorAll('.opt')];
-  btns.forEach((b) => {
-    b.onclick = () => {
-      if (session.answered) return;
-      const picked = item.opts[+b.dataset.i];
-      const correct = picked === w[field];
-      btns.forEach((x) => {
-        x.disabled = true;
-        if (item.opts[+x.dataset.i] === w[field]) x.classList.add('right');
-      });
-      if (!correct) b.classList.add('wrong');
-      grade(correct);
-      document.getElementById('fb').innerHTML = feedbackHtml(w, correct);
-      document.getElementById('next').onclick = next;
-    };
-  });
+  const finish = (picked) => {
+    if (session.answered) return;
+    const correct = !!picked && item.opts[+picked.dataset.i] === w[field];
+    btns.forEach((x) => {
+      x.disabled = true;
+      if (item.opts[+x.dataset.i] === w[field]) x.classList.add('right');
+    });
+    if (picked && !correct) picked.classList.add('wrong');
+    grade(correct);
+    document.getElementById('fb').innerHTML = feedbackHtml(w, correct);
+    document.getElementById('next').onclick = next;
+  };
+  btns.forEach((b) => { b.onclick = () => finish(b); });
+  document.getElementById('idk').onclick = () => finish(null);
 }
 
 function viewSpell(w, item) {
@@ -320,6 +351,7 @@ function viewSpell(w, item) {
       <div id="act">
         <button class="btn" type="submit">확인</button>
         <button class="btn ghost" type="button" id="hb">힌트 보기</button>
+        <button class="btn ghost" type="button" id="idk">모르겠어요</button>
       </div>
     </form>
     <div id="fb"></div>`;
@@ -330,16 +362,19 @@ function viewSpell(w, item) {
     document.getElementById('hint').textContent = `첫 글자는 "${w.w[0]}", 모두 ${w.w.length}글자예요.`;
     input.focus();
   };
-  document.getElementById('sf').onsubmit = (e) => {
-    e.preventDefault();
-    if (session.answered) { next(); return; }
-    if (!input.value.trim()) return;
-    const correct = norm(input.value) === norm(w.w);
+  const finish = (correct) => {
     input.readOnly = true;
     document.getElementById('act').remove();
     grade(correct);
     document.getElementById('fb').innerHTML = feedbackHtml(w, correct);
     document.getElementById('next').onclick = next;
+  };
+  document.getElementById('idk').onclick = () => finish(false);
+  document.getElementById('sf').onsubmit = (e) => {
+    e.preventDefault();
+    if (session.answered) { next(); return; }
+    if (!input.value.trim()) return;
+    finish(norm(input.value) === norm(w.w));
   };
 }
 
@@ -358,6 +393,120 @@ function viewDone() {
     ${p.unseen ? '<button class="btn ghost" id="more">새 단어 5개 더 하기</button>' : ''}`;
   document.getElementById('home').onclick = () => { route = 'home'; render(); };
   const m = document.getElementById('more'); if (m) m.onclick = () => startSession(5);
+}
+
+/* ---------- 철자 시험 ---------- */
+// 시험은 공부와 따로입니다. 복습 일정은 바꾸지 않고, 끝난 뒤에 한꺼번에 채점해 보여 줍니다.
+let testOpt = { scope: 'learned', count: 10, kind: 'meaning' };
+function testPool(scope) {
+  return state.words.filter((w) => scope === 'all' || state.prog[w.id]);
+}
+function viewTestSetup() {
+  const o = testOpt;
+  const opt = (val, cur, label) => `<option value="${val}"${String(val) === String(cur) ? ' selected' : ''}>${label}</option>`;
+  const nLearned = testPool('learned').length;
+  if (!nLearned && o.scope === 'learned') o.scope = 'all';
+  $view.innerHTML = `
+    <h1>✏️ 철자 시험</h1>
+    <form class="card" id="tf">
+      <label for="ts" style="margin-top:0">시험 볼 단어</label>
+      <select id="ts">${nLearned ? opt('learned', o.scope, `배운 단어 (${nLearned}개)`) : ''}${opt('all', o.scope, `단어장 전체 (${state.words.length}개)`)}</select>
+      <label for="tc">문제 수</label>
+      <select id="tc">${[5, 10, 20, 30].map((n) => opt(n, o.count, n + '문제')).join('')}${opt(0, o.count, '전부')}</select>
+      <label for="tk">시험 방식</label>
+      <select id="tk">${opt('meaning', o.kind, '뜻을 보고 쓰기')}${opt('listen', o.kind, '소리를 듣고 쓰기 (받아쓰기)')}</select>
+      <p class="sub">시험이 끝나면 한꺼번에 채점해요. 시험 결과는 복습 일정을 바꾸지 않아요.</p>
+      <button class="btn" type="submit">시험 시작</button>
+      <button class="btn ghost" type="button" id="back">돌아가기</button>
+    </form>`;
+  document.getElementById('ts').onchange = (e) => { o.scope = e.target.value; };
+  document.getElementById('tc').onchange = (e) => { o.count = +e.target.value; };
+  document.getElementById('tk').onchange = (e) => { o.kind = e.target.value; };
+  document.getElementById('back').onclick = () => { route = 'home'; render(); };
+  document.getElementById('tf').onsubmit = (e) => {
+    e.preventDefault();
+    let ids = shuffle(testPool(o.scope)).map((w) => w.id);
+    if (o.count) ids = ids.slice(0, o.count);
+    startTest(ids, o.kind);
+  };
+}
+function startTest(ids, kind) {
+  if (!ids.length) return;
+  test = { ids, kind, idx: 0, results: [] };
+  preload(ids.map((id) => byId(id).w));
+  route = 'test';
+  render();
+}
+function viewTest() {
+  const w = byId(test.ids[test.idx]);
+  if (!w) { test.idx++; if (test.idx >= test.ids.length) finishTest(); else render(); return; }
+  const listen = test.kind === 'listen';
+  $view.innerHTML = `<div class="study-top"><button class="quit" id="quit" aria-label="그만하기">✕</button>
+      <div class="bar"><i style="width:${test.idx / test.ids.length * 100}%"></i></div>
+      <span class="sub">${test.idx + 1} / ${test.ids.length}</span></div>
+    <div class="card">
+      ${listen
+        ? `<div class="label">잘 듣고 영어 단어를 써요</div>
+           <div class="center"><button class="speak huge" id="sp" aria-label="다시 듣기">🔊</button></div>
+           <p class="sub center" id="mh"><button class="btn small ghost" type="button" id="mb">뜻 힌트 보기</button></p>`
+        : `<div class="label">뜻을 보고 영어 단어를 써요</div>
+           <div class="meaning">${esc(w.m)}</div>
+           ${hasBlank(w) ? `<div class="sentence">${sentenceHtml(w, true)}</div><p class="sub">${esc(w.sk)}</p>` : ''}`}
+    </div>
+    <form id="sf" autocomplete="off">
+      <input class="spell" id="in" type="text" inputmode="text" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="영어 단어 입력">
+      <button class="btn" type="submit">${test.idx + 1 === test.ids.length ? '시험 끝내기' : '다음 문제'}</button>
+      <p class="sub center">모르면 비워 두고 넘어가도 돼요.</p>
+    </form>`;
+  document.getElementById('quit').onclick = () => {
+    if (confirm('시험을 그만둘까요? 이번 시험은 기록되지 않아요.')) { test = null; route = 'home'; render(); }
+  };
+  const input = document.getElementById('in');
+  input.focus();
+  if (listen) {
+    document.getElementById('sp').onclick = () => { speak(w.w); input.focus(); };
+    document.getElementById('mb').onclick = () => { document.getElementById('mh').textContent = w.m; input.focus(); };
+    speak(w.w);
+  }
+  document.getElementById('sf').onsubmit = (e) => {
+    e.preventDefault();
+    test.results.push({ id: w.id, typed: input.value.trim(), ok: norm(input.value) === norm(w.w) });
+    test.idx++;
+    if (test.idx >= test.ids.length) finishTest(); else render();
+  };
+}
+function finishTest() {
+  const ok = test.results.filter((r) => r.ok).length;
+  state.stars += ok;
+  state.tests.push({ d: today(), n: test.results.length, ok, kind: test.kind });
+  state.tests = state.tests.slice(-100);
+  save();
+  route = 'testdone';
+  render();
+}
+function viewTestDone() {
+  const rs = test.results, ok = rs.filter((r) => r.ok).length;
+  const wrong = rs.filter((r) => !r.ok);
+  $view.innerHTML = `
+    <div class="big">${ok === rs.length ? '💯' : '✏️'}</div>
+    <h1 class="center">${rs.length}문제 중 ${ok}문제 정답</h1>
+    <p class="center sub">맞힌 문제만큼 별 ${ok}개를 받았어요. ⭐</p>
+    <div class="card"><ul class="wlist tlist">${rs.map((r, i) => {
+      const w = byId(r.id);
+      return `<li data-i="${i}"><span class="mk ${r.ok ? 'ok' : 'no'}">${r.ok ? '○' : '✕'}</span>
+        <div class="grow"><div class="w">${esc(w.w)}</div><div class="m">${esc(w.m)}</div>
+        ${r.ok ? '' : `<div class="typed">내가 쓴 답: ${r.typed ? esc(r.typed) : '(비워 둠)'}</div>`}</div>
+        <button class="speak" aria-label="발음 듣기">🔊</button></li>`;
+    }).join('')}</ul></div>
+    ${wrong.length ? '<button class="btn" id="again">틀린 단어만 다시 시험</button>' : ''}
+    <button class="btn ghost" id="home">처음으로</button>`;
+  $view.querySelector('.tlist').onclick = (e) => {
+    const li = e.target.closest('li[data-i]');
+    if (li && e.target.closest('.speak')) speak(byId(rs[+li.dataset.i].id).w);
+  };
+  const again = document.getElementById('again');
+  if (again) again.onclick = () => startTest(shuffle(wrong.map((r) => r.id)), test.kind);
+  document.getElementById('home').onclick = () => { test = null; route = 'home'; render(); };
 }
 
 /* ---------- 단어장 ---------- */
@@ -472,8 +621,13 @@ function viewRecord() {
       ${rows ? `<table><tr><th>날짜</th><th>문제</th><th>정답률</th><th>새 단어</th><th>복습</th></tr>${rows}</table>`
              : '<p class="sub">아직 기록이 없어요.</p>'}
     </div>
+    <div class="card"><b>철자 시험 기록</b>
+      ${state.tests.length ? `<table><tr><th>날짜</th><th>방식</th><th>문제</th><th>정답</th></tr>${state.tests.slice(-10).reverse().map((x) =>
+        `<tr><td>${x.d.slice(5).replace('-', '/')}</td><td>${x.kind === 'listen' ? '듣고 쓰기' : '뜻 보고 쓰기'}</td><td>${x.n}</td><td>${x.ok}</td></tr>`).join('')}</table>`
+        : '<p class="sub">아직 본 시험이 없어요.</p>'}
+    </div>
     <div class="card"><b>단어 단계</b>
-      <p class="sub">맞힐 때마다 한 단계 올라가고 복습 간격이 길어져요. 틀리면 1단계로 돌아가요.</p>
+      <p class="sub">맞힐 때마다 한 단계 올라가고 복습 간격이 길어져요. 틀리면 1단계로 돌아가요. 처음 본 단어를 바로 맞히면 이미 아는 단어로 보고 앞 단계를 건너뛰어요.</p>
       <table><tr><th>단계</th><th>다음 복습까지</th><th>단어 수</th></tr>
       <tr><td>아직 안 배움</td><td>-</td><td>${state.words.length - Object.keys(state.prog).length}</td></tr>
       ${boxes.slice(1).map((c, i) => `<tr><td>${i + 1 >= MAXBOX ? '익힘' : (i + 1) + '단계'}</td><td>${INTERVAL[i + 1]}일</td><td>${c}</td></tr>`).join('')}
@@ -492,9 +646,13 @@ function viewSettings() {
       <select id="np">${[3, 5, 10, 15, 20].map((n) => opt(n, st.newPerDay, n + '개')).join('')}</select>
       <label for="rt">발음 속도</label>
       <select id="rt">${opt(0.7, st.rate, '느리게')}${opt(0.9, st.rate, '보통')}${opt(1.05, st.rate, '빠르게')}</select>
-      <label for="ty">익숙해진 단어는 직접 쓰기</label>
-      <select id="ty">${opt('1', st.typing ? '1' : '0', '켜기 (철자 입력)')}${opt('0', st.typing ? '1' : '0', '끄기 (고르기만)')}</select>
-      <button class="btn small ghost" type="button" id="test" style="margin-top:14px">발음 들어 보기</button>
+      <label for="md">문제 방식</label>
+      <select id="md">${opt('step', st.mode, '단계별 (고르기 → 빈칸 → 쓰기)')}${opt('type', st.mode, '처음부터 직접 쓰기')}${opt('choice', st.mode, '고르기만')}</select>
+      <label for="vc">직접 추가한 단어를 읽을 기기 목소리</label>
+      <select id="vc">${opt('', st.voice, '자동 선택')}${deviceVoices().map((v) => opt(esc(v.voiceURI), esc(st.voice), esc(v.name + ' (' + v.lang + ')'))).join('')}</select>
+      <p class="sub">기본 단어와 예문은 미리 녹음해 둔 목소리로 들려줘요. 직접 추가하거나 고친 단어만 기기 목소리로 읽어요.</p>
+      <button class="btn small ghost" type="button" id="test">녹음된 목소리 듣기</button>
+      <button class="btn small ghost" type="button" id="test2">기기 목소리 듣기</button>
     </form>
     <div class="card"><b>백업</b>
       <p class="sub">단어와 기록은 이 기기의 브라우저에만 저장돼요. 브라우저 데이터를 지우면 함께 사라지니 가끔 백업해 두세요.</p>
@@ -508,10 +666,12 @@ function viewSettings() {
     </div>`;
   document.getElementById('np').onchange = (e) => { st.newPerDay = +e.target.value; save(); };
   document.getElementById('rt').onchange = (e) => { st.rate = +e.target.value; save(); };
-  document.getElementById('ty').onchange = (e) => { st.typing = e.target.value === '1'; save(); };
-  document.getElementById('test').onclick = () => {
-    if (!('speechSynthesis' in window)) alert('이 브라우저는 발음 듣기를 지원하지 않아요.');
-    else speak('Hello! Nice to meet you.');
+  document.getElementById('md').onchange = (e) => { st.mode = e.target.value; save(); };
+  document.getElementById('vc').onchange = (e) => { st.voice = e.target.value; save(); };
+  document.getElementById('test').onclick = () => speak(BASE_WORDS[1][3]);
+  document.getElementById('test2').onclick = () => {
+    if (!('speechSynthesis' in window)) showNote('이 브라우저는 기기 목소리를 지원하지 않아요.');
+    else speakDevice('Hello! Nice to meet you.');
   };
   document.getElementById('exp').onclick = () => {
     const a = document.createElement('a');

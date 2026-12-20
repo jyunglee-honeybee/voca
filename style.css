@@ -136,3 +136,21 @@ th:first-child, td:first-child { text-align: left; }
 #nav button.on { color: var(--green); font-weight: 700; }
 body.studying #nav { display: none; }
 body.studying #view { padding-bottom: 32px; }
+
+/* 누르는 느낌과 그림자 */
+.card { box-shadow: 0 2px 0 var(--line); }
+.btn { box-shadow: 0 4px 0 rgba(0, 0, 0, .14); transition: transform .06s, box-shadow .06s; }
+.btn:active { transform: translateY(3px); box-shadow: 0 1px 0 rgba(0, 0, 0, .14); }
+.btn.ghost { box-shadow: none; background: var(--card); }
+.opt { box-shadow: 0 3px 0 var(--line); transition: transform .06s; }
+.opt:active { transform: translateY(2px); }
+.btn:focus-visible, .opt:focus-visible, .speak:focus-visible { outline: 3px solid var(--yellow); outline-offset: 2px; }
+
+/* 철자 시험 */
+.speak.huge { width: 96px; height: 96px; font-size: 44px; margin: 14px 0 6px; }
+.tlist li { cursor: default; align-items: flex-start; }
+.mk { font-weight: 800; font-size: 20px; width: 26px; text-align: center; flex: none; }
+.mk.ok { color: var(--green); }
+.mk.no { color: var(--red); }
+.typed { color: var(--red); font-size: 15px; }
+.wlist li > .grow { flex: 1; min-width: 0; }
